@@ -4,6 +4,7 @@ let language = 'zh-CN';
 let chrome = [];
 const attributes = ['aria-label', 'placeholder', 'title'];
 const prefixes = [
+  ['已移动到分组：', 'Moved to group: '],
   ['已保存连接：', 'Connection saved: '], ['已保存分组：', 'Group saved: '],
   ['已删除连接：', 'Connection deleted: '], ['已移除分组：', 'Group removed: '],
   ['读取配置失败', 'Could not read configuration '], ['迁移失败：', 'Migration failed: '],

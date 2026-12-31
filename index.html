@@ -67,8 +67,16 @@
         </section>
         <div class="splitter vertical sessions-splitter" data-split="sessions" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="sessions" aria-label="会话栏宽度" title="拖动调整会话栏宽度，双击恢复默认"></div>
         <aside class="panel sessions" id="sessions" aria-label="会话管理">
-          <div class="panel-header"><span><i class="square blue"></i> Session</span><span><button data-action="new-group" aria-label="新建分组" title="新建分组">＋</button><button data-action="settings" aria-label="配置设置" title="配置设置">⚙</button><button data-action="toggle-sessions" aria-label="隐藏会话栏" title="隐藏会话栏">×</button></span></div>
-          <div class="filter"><input id="session-filter" aria-label="筛选会话" placeholder="Filter" spellcheck="false"></div>
+          <div class="panel-header"><span><i class="square blue"></i> Session</span><span>
+            <button data-action="new-group" aria-label="新建分组" title="新建分组">＋</button>
+            <button id="session-menu" aria-haspopup="menu" aria-label="会话整理" title="会话整理">⋮</button>
+            <button data-action="settings" aria-label="配置设置" title="配置设置">⚙</button>
+            <button data-action="toggle-sessions" aria-label="隐藏会话栏" title="隐藏会话栏">×</button>
+          </span></div>
+          <div class="filter">
+            <input id="session-filter" aria-label="筛选会话" placeholder="Filter" spellcheck="false">
+            <button type="button" id="session-filter-clear" class="filter-clear" aria-label="清除筛选" title="清除筛选" hidden>×</button>
+          </div>
           <div id="tree" class="tree scroll"></div>
           <div class="splitter horizontal" data-split="tree" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="tree" aria-label="会话树高度" title="拖动调整 Session / Outline 高度，双击恢复默认"></div>
           <section class="outline-panel" aria-label="终端命令大纲">

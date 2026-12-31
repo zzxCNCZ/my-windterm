@@ -3,7 +3,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { formatSize, makeFiler } from './filer.js';
 import { installSplitters } from './layout.js';
 import { directoryHooks } from './terminal-directory.js';
-import { connectionTabs, filterSessions, restoreTabs, savedTabs, withoutGroup } from './model.js';
+import { connectionSiblings, connectionTabs, filterSessions, moveConnection, moveGroup, restoreTabs,
+  savedTabs, sortConnectionsByName, sortGroupsByName, stepConnection, stepGroup, withoutGroup } from './model.js';
+import { installSessionDrag } from './session-dnd.js';
 import { makeTerminal, newId } from './terminal.js';
 import { terminalAppearance } from './appearance.js';
 import { editPreferences } from './preferences.js';
@@ -19,6 +21,9 @@ const form = find('#editor-form');
 const fields = find('#editor-fields');
 const popup = find('#popup');
 const filter = find('#session-filter');
+const filterClear = find('#session-filter-clear');
+const tree = find('#tree');
+const sessionMenu = find('#session-menu');
 const tabs = new Map();
 const collapsedGroups = new Set();
 const stateLabels = { idle: '未连接', starting: '启动中', running: 'SSH 运行中', stopping: '断开中' };
@@ -73,8 +78,29 @@ function saveTabs() {
   if (view) saveLocal(`my-windterm:tabs:${view.profilePath}`, savedTabs(tabs.values(), activeId));
 }
 
+function saveCollapsedGroups() {
+  if (view) saveLocal(`my-windterm:collapsed-groups:${view.profilePath}`, [...collapsedGroups]);
+}
+
+function setCollapsedGroups(ids) {
+  collapsedGroups.clear();
+  for (const id of ids) collapsedGroups.add(id);
+  saveCollapsedGroups();
+  renderTree();
+}
+
 function applyView(next, restore = false) {
+  const changedFolder = next.profilePath !== view?.profilePath;
   view = next;
+  if (restore || changedFolder) {
+    collapsedGroups.clear();
+    const saved = loadLocal(`my-windterm:collapsed-groups:${view.profilePath}`);
+    if (Array.isArray(saved)) for (const id of saved) collapsedGroups.add(id);
+  }
+  const groupIds = new Set(next.profile.groups.map(group => group.id));
+  const count = collapsedGroups.size;
+  for (const id of collapsedGroups) if (!groupIds.has(id)) collapsedGroups.delete(id);
+  if (count !== collapsedGroups.size) saveCollapsedGroups();
   const connections = new Map(next.profile.connections.map(connection => [connection.id, connection]));
   for (const [id, session] of tabs) {
     if (connections.has(session.connection.id)) session.connection = connections.get(session.connection.id);
@@ -85,7 +111,7 @@ function applyView(next, restore = false) {
     for (const { id, connection } of saved.tabs) createTab(connection, id);
     activeId = saved.active;
   }
-  selectedConnectionId = active()?.connection.id ?? null;
+  if (restore || changedFolder || !connections.has(selectedConnectionId)) selectedConnectionId = active()?.connection.id ?? null;
   render();
 }
 
@@ -113,7 +139,6 @@ async function saveProfile(next) {
 function restoreForFolder(next) {
   for (const id of tabs.keys()) removeTab(id);
   activeId = null;
-  collapsedGroups.clear();
   applyView(next, true);
 }
 
@@ -236,6 +261,7 @@ function render(focus = false) {
   for (const item of each('[data-action="sync"]')) item.disabled = !platform.remoteFiles || (!profile().connections.length && !selected);
   find('#sender button[type="submit"]').disabled = selected?.state !== 'running';
   for (const item of each('[data-action="new-connection"], [data-action="new-group"]')) item.disabled = !view;
+  sessionMenu.disabled = !view;
   renderTree();
   renderOutline(selected);
   attachSearch(selected);
@@ -282,57 +308,138 @@ function closeSearch() {
   active()?.show(true, true);
 }
 
+async function organize(next, message, expandId) {
+  if (next === profile()) return;
+  await saveProfile(next);
+  if (collapsedGroups.delete(expandId)) {
+    saveCollapsedGroups();
+    renderTree();
+  }
+  status(message);
+}
+
+function moveTo(connectionId, target) {
+  const next = moveConnection(profile(), connectionId, target);
+  const group = profile().groups.find(item => item.id === target.groupId);
+  const message = target.type === 'group' ? `已移动到分组：${group?.name ?? t('未分组')}` : '已移动连接';
+  return organize(next, message, target.groupId);
+}
+
+function canReorder() {
+  return view && !profileBusy && !loadingProfile && !filter.value.trim();
+}
+
+const cancelTreeDrag = installSessionDrag(tree, {
+  enabled: canReorder,
+  onStart: closePopup,
+  drop(source, target) {
+    run(() => source.kind === 'group'
+      ? organize(moveGroup(profile(), source.groupId, target.groupId, target.position), '已移动分组')
+      : moveTo(source.connectionId, target));
+  },
+});
+
+async function stepRow(source, direction) {
+  if (!canReorder()) return;
+  const group = source.kind === 'group';
+  const key = group ? 'groupId' : 'connectionId';
+  const next = group ? stepGroup(profile(), source.groupId, direction)
+    : stepConnection(profile(), source.connectionId, direction);
+  await organize(next, group ? '已移动分组' : '已移动连接');
+  const row = [...tree.children].find(item => item.dataset.kind === source.kind && item.dataset[key] === source[key]);
+  row?.querySelector('.tree-label').focus();
+}
+
+function stepItems(source) {
+  const group = source.kind === 'group';
+  const siblings = group ? profile().groups : connectionSiblings(profile(), source.connectionId);
+  const index = siblings.findIndex(item => item.id === (group ? source.groupId : source.connectionId));
+  return [-1, 1].map(direction => ({
+    label: group ? (direction < 0 ? '上移分组' : '下移分组') : (direction < 0 ? '上移' : '下移'),
+    shortcut: direction < 0 ? 'Alt ↑' : 'Alt ↓',
+    disabled: !canReorder() || index < 0 || !siblings[index + direction],
+    handler: () => stepRow(source, direction),
+  }));
+}
+
 function treeConnection(connection, nested) {
   const row = element('div', `tree-row${nested ? ' nested' : ''}${selectedConnectionId === connection.id ? ' selected' : ''}`);
+  Object.assign(row.dataset, { kind: 'connection', connectionId: connection.id,
+    groupId: nested ? connection.groupId : '', name: connection.name });
   const item = button(null, 'tree-label', event => {
     selectedConnectionId = connection.id;
-    for (const sibling of find('#tree').querySelectorAll('.selected')) sibling.classList.remove('selected');
+    for (const sibling of tree.querySelectorAll('.selected')) sibling.classList.remove('selected');
     row.classList.add('selected');
     if (event.detail === 0) run(() => openConnection(connection));
   });
   item.addEventListener('dblclick', () => run(() => openConnection(connection)));
   item.title = `${connection.username ? `${connection.username}@` : ''}${connection.host} · ${t('双击打开新终端')}`;
   item.append(element('span', 'dot', '●'), connection.name);
-  const menu = button('⋯', 'tree-menu', () => showPopup(menu, connectionMenu(connection)));
-  menu.setAttribute('aria-label', `${connection.name} 操作`);
+  const items = () => connectionMenu(connection, row.dataset);
+  const menu = button('⋯', 'tree-menu', () => showPopup(menu, items()));
+  menu.setAttribute('aria-label', `${connection.name} ${t('操作')}`);
   menu.setAttribute('aria-haspopup', 'menu');
-  row.addEventListener('contextmenu', event => { event.preventDefault(); showPopup(menu, connectionMenu(connection), event); });
+  row.addEventListener('contextmenu', event => { event.preventDefault(); showPopup(menu, items(), event); });
   row.append(item, menu);
   return row;
 }
 
-function connectionMenu(connection) {
-  return [
+function connectionMenu(connection, source) {
+  const items = [
     ['打开新终端', () => openConnection(connection)], ['编辑连接', () => editConnection(connection)],
     ['复制为新连接', () => editConnection({ ...connection, id: null, name: `${connection.name} (副本)` })],
-    ['目录同步', () => editSync(connection)], ['删除连接', () => confirmDeleteConnection(connection)],
+    ['目录同步', () => editSync(connection)], '---', ...stepItems(source),
+  ];
+  if (profile().groups.length || connection.groupId) {
+    const choice = (id, label) => {
+      const checked = (source.groupId || null) === id;
+      return { label, literal: true, checked, disabled: checked,
+        handler: () => moveTo(connection.id, { type: 'group', groupId: id }) };
+    };
+    items.push({ label: '移动到分组', shortcut: '▸', keepOpen: true, handler: show => show([
+      { label: '← 返回', keepOpen: true, handler: back => back(items) }, '---',
+      ...profile().groups.map(group => choice(group.id, group.name)), choice(null, t('未分组')),
+    ]) });
+  }
+  items.push('---', ['删除连接', () => confirmDeleteConnection(connection)]);
+  return items;
+}
+
+function groupMenu(group, source) {
+  return [
+    ['新建组内连接', () => editConnection(null, group.id)], ['重命名分组', () => editGroup(group)],
+    '---', ...stepItems(source),
+    { label: '组内按名称排序', disabled: profile().connections.filter(item => item.groupId === group.id).length < 2,
+      handler: () => organize(sortConnectionsByName(profile(), group.id), '连接已按名称排序') },
+    '---', ['移除分组', () => confirmDeleteGroup(group)],
   ];
 }
 
 function renderTree() {
-  const tree = find('#tree');
+  cancelTreeDrag();
+  tree.dataset.ungrouped = t('未分组');
+  filterClear.hidden = !filter.value;
   const query = filter.value.trim();
   const { groups, loose } = filterSessions(profile(), query);
   const nodes = [];
   for (const group of groups) {
     const expanded = query || !collapsedGroups.has(group.id);
     const row = element('div', 'tree-row');
+    Object.assign(row.dataset, { kind: 'group', groupId: group.id, name: group.name });
     const label = button(null, 'tree-label', () => {
       if (query) return;
       if (expanded) collapsedGroups.add(group.id); else collapsedGroups.delete(group.id);
+      saveCollapsedGroups();
       renderTree();
     });
     label.setAttribute('aria-expanded', String(Boolean(expanded)));
     label.append(element('span', 'tree-arrow', expanded ? '▾' : '▸'), element('span', 'folder-icon'), group.name);
-    const menu = button('⋯', 'tree-menu', () => showPopup(menu, groupMenu));
-    const groupMenu = [
-      ['新建组内连接', () => editConnection(null, group.id)], ['重命名分组', () => editGroup(group)],
-      ['移除分组', () => confirmDeleteGroup(group)],
-    ];
-    menu.setAttribute('aria-label', `${group.name} 分组操作`);
+    const items = () => groupMenu(group, row.dataset);
+    const menu = button('⋯', 'tree-menu', () => showPopup(menu, items()));
+    menu.setAttribute('aria-label', `${group.name} ${t('分组操作')}`);
     menu.setAttribute('aria-haspopup', 'menu');
-    row.addEventListener('contextmenu', event => { event.preventDefault(); showPopup(menu, groupMenu, event); });
-    row.append(label, menu);
+    row.addEventListener('contextmenu', event => { event.preventDefault(); showPopup(menu, items(), event); });
+    row.append(label, element('span', 'tree-count', group.connections.length), menu);
     nodes.push(row);
     if (expanded) nodes.push(...group.connections.map(connection => treeConnection(connection, true)));
   }
@@ -412,17 +519,31 @@ function showPopup(anchor, items, pointer) {
   popupAnchor = anchor;
   anchor.classList.add('menu-open');
   anchor.setAttribute('aria-expanded', 'true');
-  popup.replaceChildren(...items.map(([label, handler, shortcut]) => {
-    const item = button(t(label), null, () => { closePopup(); run(handler); });
-    item.setAttribute('role', 'menuitem');
-    if (shortcut) item.append(element('small', null, shortcut));
-    return item;
-  }));
-  popup.hidden = false;
   const bounds = anchor.getBoundingClientRect();
-  popup.style.left = `${Math.max(2, Math.min(pointer?.clientX ?? bounds.left, innerWidth - popup.offsetWidth - 2))}px`;
-  popup.style.top = `${Math.max(2, Math.min(pointer?.clientY ?? bounds.bottom, innerHeight - popup.offsetHeight - 2))}px`;
-  popup.firstElementChild?.focus();
+  function show(entries) {
+    popup.replaceChildren(...entries.map(entry => {
+      if (entry === '---' || entry.separator) return element('hr', 'popup-separator');
+      const { label, handler, shortcut, disabled, checked, keepOpen, literal } = Array.isArray(entry)
+        ? { label: entry[0], handler: entry[1], shortcut: entry[2] } : entry;
+      const item = button(literal ? label : t(label), null, event => {
+        if (keepOpen) {
+          event.stopPropagation();
+          run(() => handler(show));
+        } else { closePopup(); run(handler); }
+      });
+      item.disabled = Boolean(disabled);
+      item.setAttribute('role', checked === undefined ? 'menuitem' : 'menuitemradio');
+      if (checked !== undefined) item.setAttribute('aria-checked', String(checked));
+      if (checked || shortcut) item.append(element('small', null, checked ? '✓' : shortcut));
+      return item;
+    }));
+    popup.hidden = false;
+    popup.scrollTop = 0;
+    popup.style.left = `${Math.max(2, Math.min(pointer?.clientX ?? bounds.left, innerWidth - popup.offsetWidth - 2))}px`;
+    popup.style.top = `${Math.max(2, Math.min(pointer?.clientY ?? bounds.bottom, innerHeight - popup.offsetHeight - 2))}px`;
+    popup.querySelector('button:enabled')?.focus();
+  }
+  show(items);
 }
 
 function openEditor(title, body, buttons, onSubmit = null) {
@@ -814,6 +935,12 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
+  if (event.target === filter && filter.value && event.key === 'Escape' && !event.isComposing) {
+    event.preventDefault();
+    event.stopPropagation();
+    clearSessionFilter();
+    return;
+  }
   if (!editor.open && event.metaKey && !event.ctrlKey && !event.altKey) {
     const key = event.key.toLowerCase();
     if (key === ',' && !event.shiftKey) {
@@ -847,7 +974,7 @@ document.addEventListener('keydown', event => {
   }
   if (!popup.hidden && ['Escape', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
     event.preventDefault();
-    const items = [...popup.children];
+    const items = [...popup.querySelectorAll('button:enabled')];
     const index = items.indexOf(document.activeElement);
     if (event.key === 'Escape') { popupAnchor?.focus(); closePopup(); }
     else items[(index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
@@ -884,7 +1011,34 @@ form.addEventListener('submit', async event => {
   }
 });
 editor.addEventListener('cancel', event => { if (dialogBusy) event.preventDefault(); });
+function clearSessionFilter() {
+  filter.value = '';
+  renderTree();
+  filter.focus();
+}
+
 filter.addEventListener('input', renderTree);
+filterClear.addEventListener('click', clearSessionFilter);
+tree.addEventListener('keydown', event => {
+  if (editor.open || !popup.hidden || !canReorder() || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+    || !['ArrowUp', 'ArrowDown'].includes(event.key) || !event.target.matches('.tree-label, .tree-row')) return;
+  event.preventDefault();
+  const row = event.target.closest('.tree-row');
+  run(() => stepRow(row.dataset, event.key === 'ArrowUp' ? -1 : 1));
+});
+sessionMenu.addEventListener('click', () => {
+  const { groups, connections } = profile();
+  showPopup(sessionMenu, [
+    ['新建 SSH 连接', actions['new-connection']], ['新建分组', actions['new-group']], '---',
+    { label: '全部展开', disabled: !collapsedGroups.size, handler: () => setCollapsedGroups([]) },
+    { label: '全部折叠', disabled: collapsedGroups.size === groups.length,
+      handler: () => setCollapsedGroups(groups.map(group => group.id)) }, '---',
+    { label: '分组按名称排序', disabled: groups.length < 2,
+      handler: () => organize(sortGroupsByName(profile()), '分组已按名称排序') },
+    { label: '全部连接按名称排序', disabled: connections.length < 2,
+      handler: () => organize(sortConnectionsByName(profile()), '连接已按名称排序') },
+  ]);
+});
 find('#outline-filter').addEventListener('input', () => renderOutline(active()));
 const outlineMenu = find('#outline-menu');
 outlineMenu.addEventListener('click', () => {
